@@ -1,411 +1,153 @@
-# ============================================================================
-#  Windows RDP (guided, zero-setup, auto-looping)
-# ============================================================================
-#  WHAT IT DOES
-#    Starts a fresh Windows Server on GitHub Actions, joins it to Tailscale,
-#    turns on RDP, and keeps it alive for a set number of minutes. On the first
-#    run it SHOWS A TAILSCALE LINK and PAUSES until the machine is linked, then
-#    continues automatically. When time is up it saves your files + the
-#    Tailscale login and starts the next machine.
-#
-#  NO SECRETS REQUIRED
-#    - Files and the Tailscale login are kept with the Actions cache, not a
-#      separate repo, so there is no GH_PAT and no "state" repo to create.
-#    - The auto-loop uses the built-in GITHUB_TOKEN.
-#    - The RDP password is generated once, saved with the state, and printed
-#      in the run so you can connect.
-#    - Optional Telegram: paste a bot token into the "telegram_token" field
-#      ONCE. The workflow prints a t.me link, you tap Start, and it finds your
-#      chat automatically. The token and chat id are saved with the state, so
-#      later runs (even manual ones) reuse them with no typing.
-#
-#  QUICK SETUP
-#    1. Put this file at .github/workflows/rdp.yml in a PRIVATE repo.
-#    2. (Optional) Create a Telegram bot once: open https://t.me/BotFather,
-#       send /newbot, pick a name, copy the token. You will paste it when
-#       starting the workflow. No GitHub settings needed.
-#    3. Actions > Windows RDP > Run workflow. Paste the bot token if you have
-#       one. Leave everything else as is.
-#    4. Open the Tailscale link that appears in the log/summary/Telegram.
-#    5. When the banner "RDP CONNECTION DETAILS" appears, use Host/IP +
-#       Username + Password with any RDP client.
-#
-#  HOW USERS CONNECT
-#    - Install Tailscale on the device and sign in with the same account.
-#    - Open an RDP app (Windows Remote Desktop, Microsoft Remote Desktop,
-#      Remmina, ...) and enter the Host/IP, Username and Password.
-#
-#  NOTES
-#    - One machine runs at most ~5h30m (GitHub limit); the loop restarts it.
-#    - Files in D:\Migration always persist across machines (via the cache).
-#    - The RDP username/password are printed in the run. Keep the repo PRIVATE.
-#    - Optional settings (TS_HOSTNAME, RDP_USER) may be repo Variables or
-#      Secrets. TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID also work as secrets.
-# ============================================================================
+name: Kazama Windows RDP (Tailscale)
 
-name: Windows RDP (auto-loop)
+run-name: "Kazama RDP · ${{ inputs.windows }} · boost ${{ inputs.boost }}"
 
 on:
   workflow_dispatch:
     inputs:
-      runtime_minutes:
-        description: "How long to keep the machine up (minutes, max 340)"
-        required: false
-        default: "330"
-      test_mode:
-        description: "Test run (5 minutes, does not auto-loop)"
+      windows:
+        description: "Windows version"
+        type: choice
+        default: windows-latest
+        options:
+          - windows-latest
+          - windows-2025
+          - windows-2022
+      boost:
+        description: "Storage Booster: safe = caches | deep = + system leftovers | max = + removes apps/SDKs (Edge, Unity, R, Haskell, Visual Studio...)"
+        type: choice
+        default: max
+        options: ["off", "safe", "deep", "max"]
+      nla:
+        description: "Network Level Authentication. Turn OFF only to troubleshoot 'credentials rejected' errors (safe only over Tailscale)"
+        type: boolean
+        default: true
+      slow_cleanup:
+        description: "Booster deep/max: also run DISM component cleanup and clear event logs (slow, small gain)"
         type: boolean
         default: false
-      telegram_token:
-        description: "Paste your @BotFather token here (optional; saved automatically for next runs)"
-        required: false
+      boost_max_minutes:
+        description: "Storage Booster time limit in minutes (steps that would start later are skipped; 0 = unlimited)"
+        type: string
+        default: "20"
+      keep:
+        description: "Apps to KEEP in max mode (comma separated ids, see windows/kazama-catalog.psd1). Chrome is always kept."
+        type: string
+        default: "chrome"
+      duration:
+        description: "Max session length in minutes (10-345)"
+        type: string
+        default: "330"
+      idle_timeout:
+        description: "Stop after N minutes with no active RDP session (0 = never)"
+        type: string
+        default: "30"
+      username:
+        description: "RDP username (password = RDP_PASSWORD secret)"
+        type: string
+        default: "kazama"
+      tailscale_hostname:
+        description: "Tailscale machine name (empty = kazama-win-<run id>)"
         type: string
         default: ""
+      packages:
+        description: "Optional Chocolatey packages, e.g. googlechrome,vscode"
+        type: string
+        default: ""
+      save_files:
+        description: "Upload Desktop + Documents as an artifact when the session ends"
+        type: boolean
+        default: false
+      language:
+        description: "Log language"
+        type: choice
+        default: en
+        options: [en, id]
 
 permissions:
   contents: read
-  actions: write
 
 concurrency:
-  group: rdp-singleton
+  group: kazama-rdp
   cancel-in-progress: false
-
-defaults:
-  run:
-    shell: pwsh
 
 jobs:
   rdp:
-    runs-on: windows-2025
+    name: Kazama RDP (${{ inputs.windows }})
+    runs-on: ${{ inputs.windows }}
     timeout-minutes: 360
+    defaults:
+      run:
+        shell: pwsh
     env:
-      RDP_USER: ${{ vars.RDP_USER || secrets.RDP_USER || 'rdpuser' }}
-      TS_HOSTNAME: ${{ vars.TS_HOSTNAME || secrets.TS_HOSTNAME || 'myrdp' }}
-      MIGRATION: D:\Migration
-
+      KZ_LANG: ${{ inputs.language }}
+      KZ_USERNAME: ${{ inputs.username }}
+      KZ_WINDOWS: ${{ inputs.windows }}
+      KZ_DURATION: ${{ inputs.duration }}
+      KZ_IDLE: ${{ inputs.idle_timeout }}
+      KZ_TS_HOSTNAME: ${{ inputs.tailscale_hostname }}
+      KZ_PACKAGES: ${{ inputs.packages }}
+      KZ_KEEP: ${{ inputs.keep }}
+      KZ_RDP_NLA: ${{ inputs.nla }}
+      KZ_SLOW_CLEANUP: ${{ inputs.slow_cleanup }}
+      KZ_BOOST_MAX_MINUTES: ${{ inputs.boost_max_minutes }}
+      KZ_SAVE_FILES: ${{ inputs.save_files }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # ----------------------------------------------------------------------
-      # 0. Explain the flow. Never fails.
-      # ----------------------------------------------------------------------
-      - name: Setup check and connection guide
+      - name: Start timer
+        run: Add-Content -Path $env:GITHUB_ENV -Value "KZ_STARTED_AT=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())"
+
+      - name: Set up RDP
         env:
-          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
-          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TG_INPUT: ${{ inputs.telegram_token }}
           RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
-        run: |
-          $ErrorActionPreference = "Continue"
-          $sum = $env:GITHUB_STEP_SUMMARY
-          function W($t) { if ($sum) { $t | Out-File -FilePath $sum -Append -Encoding utf8 } }
+          RDP_PASSWORD_VAR: ${{ vars.RDP_PASSWORD }}
+        run: ./scripts/setup-rdp.ps1
 
-          $tgReady = [bool]($env:TG_TOKEN -or $env:TG_INPUT)
-          $runUrl = "https://github.com/${{ github.repository }}/actions/workflows/rdp.yml"
-          W "# Windows RDP - setup"
-          W ""
-          W "**This page is the control panel:** $runUrl"
-          W ""
-          W "Click **Run workflow** there. The **telegram_token** box is where you paste the token - that is the input UI."
-          W ""
-          W "## What will happen"
-          if ($env:TS_AUTHKEY) {
-            W "1. This machine joins Tailscale with your auth key."
-          } else {
-            W "1. A **Tailscale login link** appears below and the workflow **pauses** until you link the machine."
-          }
-          W "2. RDP is enabled. A password is generated once, saved with the state, and printed."
-          W "3. You get the Host/IP, Username and Password (in the log, summary and Telegram)."
-          W "4. Files in ``D:\Migration`` and the Tailscale login are saved for the next machine."
-          W ""
-          W "## Configuration"
-          W "| Setting | Status |"
-          W "| --- | --- |"
-          W "| State + auto-loop | built in (no secrets, no extra repo) |"
-          W "| Telegram | $(if ($tgReady) { 'enabled' } else { 'not set (optional) - paste a bot token in the Run workflow field' }) |"
-          W "| Tailscale | $(if ($env:TS_AUTHKEY) { 'auth key' } else { 'interactive link' }) |"
-          W "| RDP password | $(if ($env:RDP_PASSWORD) { 'from secret' } else { 'will be generated + saved' }) |"
-          W ""
-          W "## How users connect"
-          W "1. Install Tailscale on the phone/PC and sign in to the same Tailscale account."
-          W "2. Open an RDP client (Windows Remote Desktop, Microsoft Remote Desktop, Remmina, ...)."
-          W "3. Use the **Host/IP**, **Username** and **Password** from the end of this run."
-          W ""
-          W "## Telegram (optional, one paste)"
-          if ($tgReady) {
-            W "A t.me link will appear in a moment. Tap it, press **Start**, and this run sends the details to that chat."
-            W "The token and chat are then saved with the state, so future runs need no input."
-          } else {
-            W "1. Open https://t.me/BotFather and send ``/newbot``. Pick a name."
-            W "2. Copy the token it gives you (looks like ``123456:ABC-DEF...``)."
-            W "3. On this repo page: **Actions > Windows RDP > Run workflow**, and paste it into the **telegram_token** box. That box is the input UI - no Settings screen and no secret."
-            W "4. Open the t.me link printed below, press **Start**, and setup is complete. The token + chat are saved automatically, so next time you just click Run workflow."
-          }
-          W ""
-          Write-Host "Setup check complete."
+      - name: Kazama desktop (wallpaper + booster shortcut)
+        run: ./windows/kazama-setup.ps1 -Language '${{ inputs.language }}' -Booster '${{ inputs.boost }}' -Keep "$env:KZ_KEEP" -Schedule off -Wallpaper true
 
-      # ----------------------------------------------------------------------
-      # 1. Install Tailscale, then stop it so its login can be restored.
-      # ----------------------------------------------------------------------
-      - name: Install Tailscale
-        run: |
-          $ErrorActionPreference = "Continue"
-          $exe = "C:\Program Files\Tailscale\tailscale.exe"
-          if (-not (Test-Path $exe)) {
-            Write-Host "Installing Tailscale..."
-            $dst = Join-Path $env:TEMP "tailscale-setup.exe"
-            Invoke-WebRequest "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe" -OutFile $dst -UseBasicParsing
-            Start-Process $dst -ArgumentList "/quiet" -Wait
-          } else {
-            Write-Host "Tailscale already installed."
-          }
+      - name: Install extra packages
+        if: inputs.packages != ''
+        run: ./scripts/install-packages.ps1
 
-      - name: Stop Tailscale (ready for state restore)
-        run: |
-          $ErrorActionPreference = "Continue"
-          Stop-Service Tailscale -Force -ErrorAction SilentlyContinue
-          Start-Sleep -Seconds 3
-          New-Item -ItemType Directory -Force -Path $env:MIGRATION | Out-Null
-          Write-Host "Tailscale stopped."
+      - name: Tailscale
+        id: tailscale
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+          TAILSCALE_AUTHKEY_VAR: ${{ vars.TAILSCALE_AUTHKEY }}
+        run: ./scripts/tunnel-tailscale.ps1
 
-      # ----------------------------------------------------------------------
-      # 2. Restore files + Tailscale login from the last machine (Actions
-      #    cache - no repo, no token, no secrets).
-      # ----------------------------------------------------------------------
-      - name: Restore state (files + Tailscale login)
-        id: restore
-        uses: actions/cache/restore@v4
+      - name: Show connection details
+        env:
+          KZ_HOST: ${{ steps.tailscale.outputs.host }}
+          KZ_NAME: ${{ steps.tailscale.outputs.name }}
+        run: ./scripts/show-connection.ps1
+
+      - name: Connection self-test
+        env:
+          KZ_HOST: ${{ steps.tailscale.outputs.host }}
+        run: ./scripts/diagnose-rdp.ps1
+
+      # The connection is ready BEFORE the booster starts, so you can already connect while it cleans up.
+      # The session timer keeps running; the booster never runs longer than boost_max_minutes.
+      - name: Storage Booster (runs while you are connected)
+        if: inputs.boost != 'off'
+        run: ./windows/kazama-booster.ps1 -Mode '${{ inputs.boost }}' -Language '${{ inputs.language }}' -Keep "$env:KZ_KEEP" -Quiet -NoPause
+
+      - name: Keep session alive
+        run: ./scripts/keepalive.ps1
+
+      - name: Cleanup
+        if: always()
+        run: ./scripts/cleanup.ps1
+
+      - name: Upload saved files
+        if: always() && inputs.save_files
+        uses: actions/upload-artifact@v4
         with:
-          path: D:\Migration
-          key: rdp-state-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            rdp-state-
-
-      - name: Prepare migration folder and Tailscale login
-        run: |
-          $ErrorActionPreference = "Continue"
-          New-Item -ItemType Directory -Force -Path $env:MIGRATION | Out-Null
-          $src = Join-Path $env:MIGRATION "tailscale"
-          $loc = @(
-            @{ Name = "programdata"; Path = "C:\ProgramData\Tailscale" },
-            @{ Name = "user";        Path = (Join-Path $env:LOCALAPPDATA "Tailscale") },
-            @{ Name = "system";      Path = "C:\Windows\System32\config\systemprofile\AppData\Local\Tailscale" }
-          )
-          $restored = 0
-          foreach ($l in $loc) {
-            $from = Join-Path $src $l.Name
-            if (-not (Test-Path $from)) { continue }
-            New-Item -ItemType Directory -Force -Path $l.Path | Out-Null
-            Get-ChildItem -Path $from -File -ErrorAction SilentlyContinue | ForEach-Object {
-              $to = Join-Path $l.Path $_.Name
-              Copy-Item $_.FullName $to -Force -ErrorAction SilentlyContinue
-              if (Test-Path $to) {
-                Write-Host ("Restored Tailscale state: " + $to)
-                $restored++
-              }
-            }
-          }
-          if ($restored -gt 0) {
-            Write-Host "Tailscale login restored from cache ($restored file(s))."
-          } else {
-            Write-Host "No saved Tailscale login found - a fresh link may be needed."
-          }
-          if (Test-Path (Join-Path $env:MIGRATION "rdp_password.txt")) {
-            Write-Host "Previous files restored from cache."
-          } else {
-            Write-Host "No previous files - starting fresh."
-          }
-
-      # ----------------------------------------------------------------------
-      # 3. Telegram: print a t.me link the user can tap, then capture the chat
-      #    id automatically. Totally optional and never blocks the RDP setup.
-      # ----------------------------------------------------------------------
-      - name: Connect Telegram (optional, no secrets needed)
-        env:
-          TG_TOKEN_SECRET: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TG_TOKEN_VAR: ${{ vars.TELEGRAM_BOT_TOKEN }}
-          TG_TOKEN_INPUT: ${{ inputs.telegram_token }}
-          TG_CHAT_SECRET: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TG_CHAT_VAR: ${{ vars.TELEGRAM_CHAT_ID }}
-        run: |
-          $ErrorActionPreference = "Continue"
-          $sum = $env:GITHUB_STEP_SUMMARY
-          function W($t) { if ($sum) { $t | Out-File -FilePath $sum -Append -Encoding utf8 } }
-
-          $fromInput = $false
-          $tg = $env:TG_TOKEN_INPUT
-          if ($tg) { $fromInput = $true } else { $tg = $env:TG_TOKEN_SECRET }
-          if (-not $tg) { $tg = $env:TG_TOKEN_VAR }
-          $tokFile = Join-Path $env:MIGRATION "telegram_token.txt"
-          if (-not $tg -and (Test-Path $tokFile)) {
-            $tg = (Get-Content $tokFile -Raw).Trim()
-          }
-          $chat = $env:TG_CHAT_SECRET
-          if (-not $chat) { $chat = $env:TG_CHAT_VAR }
-          $chatFile = Join-Path $env:MIGRATION "telegram_chat_id.txt"
-          if (-not $chat -and (Test-Path $chatFile)) { $chat = (Get-Content $chatFile -Raw).Trim() }
-          if ($tg -and $fromInput) {
-            try {
-              Set-Content -Path $tokFile -Value $tg -NoNewline -Encoding utf8
-              Write-Host "Telegram token saved for future runs."
-            } catch {}
-          } elseif ($tg) {
-            Write-Host "Using the saved Telegram token."
-          }
-
-          if (-not $tg) {
-            W ""
-            W "## Telegram: not set up (optional)"
-            Write-Host "No Telegram token - skipping Telegram (optional)."
-            "TG_TOKEN_RESOLVED=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            "TG_CHAT_RESOLVED=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            "TG_OFFSET=0" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            "TG_FROM_INPUT=0" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            exit 0
-          }
-
-          Write-Output "::add-mask::$tg"
-          $botUser = $null
-          try { $me = Invoke-RestMethod "https://api.telegram.org/bot$tg/getMe"; $botUser = $me.result.username } catch { Write-Host "Telegram getMe failed (bad token?): $_" }
-          if ($botUser) {
-            try {
-              $cmds = @(
-                @{ command = "status"; description = "RDP host, user, password and time left" },
-                @{ command = "start";  description = "Start a new runner now" },
-                @{ command = "help";   description = "Show the commands" }
-              ) | ConvertTo-Json -Compress
-              Invoke-RestMethod -Method Post -Uri "https://api.telegram.org/bot$tg/setMyCommands" -Body @{ commands = $cmds } | Out-Null
-              Write-Host "Telegram command menu registered (/status, /start, /help)."
-            } catch { Write-Host "Could not register Telegram commands: $_" }
-          }
-
-          $code = "r${{ github.run_id }}"
-          if ($botUser) {
-            $link = "https://t.me/${botUser}?start=$code"
-            Write-Host "=========================================================="
-            Write-Host " TELEGRAM: open this link to connect your chat"
-            Write-Host " $link"
-            Write-Host "=========================================================="
-            W ""
-            W "## Telegram: open this link"
-            W ""
-            W "**$link**"
-            W ""
-            W "Tap it, press **Start**, and this run sends the RDP details and buttons to that chat."
-            Write-Host "::notice title=Telegram link::Open $link and press Start to receive RDP details."
-          } else {
-            W ""
-            W "## Telegram: the bot could not be reached. Check that the token is correct."
-          }
-
-          # Drop stale updates so old /start or button presses do not replay.
-          $offset = 0
-          try {
-            $last = Invoke-RestMethod "https://api.telegram.org/bot$tg/getUpdates?offset=-1&limit=1&timeout=0"
-            $u = @($last.result) | Select-Object -Last 1
-            if ($u) { $offset = [long]$u.update_id + 1 }
-          } catch {}
-
-          $deadline = (Get-Date).AddMinutes(3)
-          if ($botUser) {
-            while (-not $chat -and (Get-Date) -lt $deadline) {
-              try {
-                $r = Invoke-RestMethod "https://api.telegram.org/bot$tg/getUpdates?timeout=15&offset=$offset"
-                if ($r -and $r.ok) {
-                  foreach ($upd in @($r.result)) {
-                    $offset = [long]$upd.update_id + 1
-                    $msg = $upd.message
-                    if (-not $chat -and $msg -and $msg.text -and $msg.text -match '^/start') {
-                      $chat = "$($msg.chat.id)"
-                      Set-Content -Path $chatFile -Value $chat -NoNewline -Encoding utf8
-                      Write-Host "Telegram chat connected: $chat"
-                      break
-                    }
-                  }
-                }
-              } catch { Write-Host "Telegram poll failed: $_"; Start-Sleep -Seconds 3 }
-            }
-          }
-
-          if ($chat) {
-            try { Invoke-RestMethod -Method Post -Uri "https://api.telegram.org/bot$tg/sendMessage" -Body @{ chat_id = $chat; text = "Telegram connected. I will send the Tailscale link, then the RDP host/user/password here." } | Out-Null } catch {}
-            W ""
-            W "Telegram setup complete and saved. Future runs reuse this token and chat with no input."
-            Write-Host "Telegram setup complete and saved (token + chat id are in the state cache)."
-          } else {
-            W ""
-            W "Telegram link not opened yet. The setup continues; the link stays valid and the keep-alive step keeps checking."
-            Write-Host "Telegram link not opened yet - continuing."
-          }
-
-          "TG_TOKEN_RESOLVED=$tg" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "TG_CHAT_RESOLVED=$chat" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "TG_OFFSET=$offset" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "TG_FROM_INPUT=$(if ($fromInput) { '1' } else { '0' })" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      # ----------------------------------------------------------------------
-      # 4. Join Tailscale. If there is no saved login, show a link and PAUSE
-      #    until the machine is linked, then continue automatically.
-      # ----------------------------------------------------------------------
-      - name: Connect Tailscale (waits for your login link if needed)
-        env:
-          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
-        run: |
-          $ErrorActionPreference = "Continue"
-          $exe = "C:\Program Files\Tailscale\tailscale.exe"
-          Start-Service Tailscale -ErrorAction SilentlyContinue
-          Start-Sleep -Seconds 3
-
-          $sum = $env:GITHUB_STEP_SUMMARY
-          function W($t) { if ($sum) { $t | Out-File -FilePath $sum -Append -Encoding utf8 } }
-          function TgRaw($text) {
-            if (-not $env:TG_TOKEN_RESOLVED -or -not $env:TG_CHAT_RESOLVED) { return }
-            try { Invoke-RestMethod -Method Post -Uri "https://api.telegram.org/bot$($env:TG_TOKEN_RESOLVED)/sendMessage" -Body @{ chat_id = $env:TG_CHAT_RESOLVED; text = $text } | Out-Null } catch {}
-          }
-          function GetStatus() {
-            try {
-              $raw = (& $exe status --json 2>$null | Out-String).Trim()
-              if (-not $raw) { return $null }
-              $idx = $raw.IndexOf('{')
-              if ($idx -gt 0) { $raw = $raw.Substring($idx) }
-              return ($raw | ConvertFrom-Json -ErrorAction Stop)
-            } catch { return $null }
-          }
-          function GetIP() {
-            try {
-              $raw = (& $exe ip -4 2>$null | Out-String).Trim()
-              if ($raw) {
-                $first = ($raw -split "\r?\n") | Where-Object { $_ } | Select-Object -First 1
-                if ($first) { return $first.Trim() }
-              }
-            } catch {}
-            return $null
-          }
-          function IsOnline() {
-            $st = GetStatus
-            if ($st) {
-              if ($st.Self -and $st.Self.Online -eq $true) { return $true }
-              if ($st.BackendState -eq 'Running') { return $true }
-              return $false
-            }
-            if (GetIP) { return $true }
-            return $false
-          }
-
-          $out = Join-Path $env:RUNNER_TEMP "ts-out.log"
-          $err = Join-Path $env:RUNNER_TEMP "ts-err.log"
-          Remove-Item $out,$err -Force -ErrorAction SilentlyContinue
-
-          if ($env:TS_AUTHKEY) {
-            W ""
-            W "## Tailscale: using auth key"
-            & $exe up --authkey "$env:TS_AUTHKEY" --hostname "$env:TS_HOSTNAME" --accept-routes --accept-dns=false 2>&1 | Out-Host
-          } elseif (IsOnline) {
-            W ""
-            W "## Tailscale: restored login is already online"
-            Write-Host "Tailscale login restored from cache - no link needed."
-            # Apply the configured name even when reusing a saved identity.
-            try { & $exe set --hostname "$env:TS_HOSTNAME" 2>&1 | Out-Host } catch {}
-          } else {
-            W ""
+          name: kazama-files-${{ github.run_id }}
+          path: ${{ runner.temp }}/kazama-files
+          if-no-files-found: ignore
+          retention-days: 3
